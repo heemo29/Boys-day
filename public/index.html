@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1"
+    />
+    <meta name="theme-color" content="#2f4a3c" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="apple-mobile-web-app-title" content="Boys' Day" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="description" content="Shared screen-free weekday planner for Hayden, Taylor, Roman, and Rhys." />
+    <title>Boys' Day</title>
+    <link rel="manifest" href="/manifest.webmanifest" />
+    <link rel="apple-touch-icon" href="/icons/apple-touch-icon.png" />
+    <link rel="icon" type="image/png" sizes="32x32" href="/icons/favicon-32.png" />
+    <link rel="stylesheet" href="/styles.css" />
+  </head>
+  <body>
+    <div id="app">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">Hayden · Taylor · Roman (3) · Rhys (1)</p>
+          <h1>Boys' Day</h1>
+        </div>
+        <div class="sync-pill" id="sync-pill" aria-live="polite">Connecting</div>
+      </header>
+
+      <main id="view" class="view"></main>
+
+      <nav class="tabbar" aria-label="Main">
+        <button class="tab is-active" data-tab="today" type="button">
+          <span class="tab-icon" aria-hidden="true">☀</span>
+          Today
+        </button>
+        <button class="tab" data-tab="bins" type="button">
+          <span class="tab-icon" aria-hidden="true">▣</span>
+          Toy Bins
+        </button>
+        <button class="tab" data-tab="ideas" type="button">
+          <span class="tab-icon" aria-hidden="true">✦</span>
+          Ideas
+        </button>
+        <button class="tab" data-tab="week" type="button">
+          <span class="tab-icon" aria-hidden="true">▦</span>
+          Week
+        </button>
+      </nav>
+    </div>
+
+    <div id="toast" class="toast" hidden></div>
+    <script type="module" src="/app.js"></script>
+  </body>
+</html>
