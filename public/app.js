@@ -5,28 +5,25 @@ const STATUS_LABELS = {
   partial: "Partial",
   screens: "Screens Used",
 };
-const HELD_LABELS = {
-  yes: "Yes",
-  partial: "Partial",
-  screens: "Screens Used",
+const HELD_TO_STATUS = {
+  yes: "held",
+  partial: "partial",
+  screens: "screens",
 };
 const LESSON_LABELS = {
   nailed: "Nailed",
   working: "Working",
   struggled: "Struggled",
 };
+const PHASE_LINE = "Pilot Dec 21–23 · Off Dec 24–Jan 3 · Launch Jan 4";
 
 const state = {
   tab: "today",
   data: null,
   rev: 0,
-  parent: "Hayden",
-  selectedKind: "Wrestling / Physical Play",
-  ideaFilter: "All",
-  historyDate: null,
-  editingBin: null,
-  editingItem: null,
-  note: "",
+  parent: localStorage.getItem("boys-day-parent") || "Hayden",
+  selectedDate: null,
+  wrapOpen: false,
   busy: false,
   dailyDraft: null,
   reportText: "",
@@ -43,19 +40,22 @@ function localDate(date = new Date()) {
   return `${year}-${month}-${day}`;
 }
 
+function addDays(iso, amount) {
+  const [y, m, d] = iso.split("-").map(Number);
+  const next = new Date(y, m - 1, d + amount);
+  return localDate(next);
+}
+
+function viewingDate() {
+  return state.selectedDate || localDate();
+}
+
 function formatLongDate(iso) {
   const [y, m, d] = iso.split("-").map(Number);
   return new Date(y, m - 1, d).toLocaleDateString(undefined, {
     weekday: "long",
     month: "short",
     day: "numeric",
-  });
-}
-
-function formatTime(iso) {
-  return new Date(iso).toLocaleTimeString(undefined, {
-    hour: "numeric",
-    minute: "2-digit",
   });
 }
 
@@ -78,14 +78,20 @@ function toast(message) {
 }
 
 function setSync(kind, label) {
-  syncPill.className = `sync-pill${kind ? ` is-${kind}` : ""}`;
-  syncPill.textContent = label;
+  syncPill.className = `sync-dot${kind ? ` is-${kind}` : ""}`;
+  syncPill.title = label;
+  syncPill.setAttribute("aria-label", label);
+}
+
+function syncParentToggle() {
+  document.querySelectorAll("[data-who]").forEach((button) => {
+    button.classList.toggle("is-on", button.dataset.who === state.parent);
+  });
 }
 
 async function api(path, options = {}) {
-  const date = localDate();
   const url = new URL(path, window.location.origin);
-  if (!url.searchParams.has("date")) url.searchParams.set("date", date);
+  if (!url.searchParams.has("date")) url.searchParams.set("date", viewingDate());
   const response = await fetch(url, {
     headers: { "Content-Type": "application/json" },
     ...options,
@@ -118,17 +124,15 @@ function currentDaily() {
   return state.dailyDraft || dailyFromServer();
 }
 
+function wrapSaved() {
+  const log = state.data?.day?.dailyLog;
+  return Boolean(log?.updatedAt && (log.screenHeld || log.romanLesson || log.worked));
+}
+
 function isEditingForm() {
   const el = document.activeElement;
   if (!el) return false;
-  return Boolean(
-    el.closest("#daily-log-form") ||
-      el.closest("#add-item-form") ||
-      el.closest(".edit-box") ||
-      el.id === "log-note" ||
-      el.id === "new-item" ||
-      el.id === "new-slot"
-  );
+  return Boolean(el.closest("#wrap-up-form") || el.id === "wrap-note");
 }
 
 async function loadState({ quiet = false } = {}) {
@@ -183,188 +187,194 @@ function statusLabel(status) {
   return STATUS_LABELS[status] || "Unset";
 }
 
-function renderBanner() {
-  const phase = state.data.phase;
+function pickCard(pick, extra = "") {
+  if (!pick?.idea) {
+    return `<div class="pick-card"><p class="muted">No activity in this pool yet.</p></div>`;
+  }
   return `
-    <aside class="banner">
-      <strong>${escapeHtml(phase.label)}</strong>
-      <span>${escapeHtml(phase.detail)}</span>
-      <span class="banner-line">Pilot Dec 21–23 · Off Dec 24–Jan 3 · Full launch Jan 4</span>
-    </aside>
+    <div class="pick-card">
+      <div class="spread">
+        <p class="pick-kicker">${escapeHtml(pick.label)}</p>
+        <button class="swap-btn" data-swap="${escapeHtml(pick.slot)}" type="button">Swap</button>
+      </div>
+      ${extra}
+      <strong class="pick-title">${escapeHtml(pick.idea.title)}</strong>
+      <p class="muted">${escapeHtml(pick.idea.detail)}</p>
+    </div>
+  `;
+}
+
+function renderDateHeader() {
+  const date = viewingDate();
+  const isToday = date === localDate();
+  return `
+    <div class="date-header">
+      <div class="date-switch">
+        <button class="date-nav" data-shift-date="-1" type="button" aria-label="Previous day">‹</button>
+        <div>
+          <p class="date-line">${escapeHtml(formatLongDate(date))}</p>
+          <p class="phase-line">${PHASE_LINE}</p>
+        </div>
+        <button class="date-nav" data-shift-date="1" type="button" aria-label="Next day">›</button>
+      </div>
+      ${isToday ? "" : `<button class="jump-today" data-jump-today type="button">Jump to Today</button>`}
+    </div>
+  `;
+}
+
+function blockMeta(item) {
+  return `
+    <div class="block-head">
+      <button class="check-toggle" data-toggle="${item.id}" type="button" aria-label="Mark ${escapeHtml(item.title)} done">${item.done ? "✓" : ""}</button>
+      <div>
+        <p class="slot">${escapeHtml(item.slot)} · ${escapeHtml(item.title)}</p>
+        ${item.done && item.checkedBy ? `<p class="checked-by">Checked by ${escapeHtml(item.checkedBy)}</p>` : ""}
+      </div>
+    </div>
+  `;
+}
+
+function renderPlanBlock(item) {
+  const { day } = state.data;
+  const picks = day.picks || {};
+  const doneClass = item.done ? "is-done" : "";
+
+  if (item.slot === "8:30–11:30") {
+    const bins = (day.activeBins || []).map((bin) => bin.name).join(" · ") || "No enrichment bins out";
+    return `
+      <article class="plan-card is-picked ${doneClass}">
+        ${blockMeta(item)}
+        ${pickCard(picks.helper)}
+        ${pickCard(picks.rhys)}
+        <div class="pick-card is-static">
+          <p class="pick-kicker">Active Bins Out</p>
+          ${
+            (day.activeBins || []).length
+              ? (day.activeBins || [])
+                  .map((bin) => `<strong class="pick-title">${escapeHtml(bin.name)}</strong>`)
+                  .join("")
+              : `<strong class="pick-title">No enrichment bins out</strong>`
+          }
+        </div>
+      </article>
+    `;
+  }
+
+  if (item.slot === "11:30–12:30") {
+    const box = day.highShelfBin;
+    return `
+      <article class="plan-card is-picked ${doneClass}">
+        ${blockMeta(item)}
+        ${pickCard(picks.lesson)}
+        <div class="pick-card is-static">
+          <p class="pick-kicker">Roman 11:30 Box</p>
+          <strong class="pick-title">${escapeHtml(box?.name || "Roman 11:30 Box")}</strong>
+          <p class="muted">High-shelf small-piece play — safe while Rhys sleeps</p>
+        </div>
+      </article>
+    `;
+  }
+
+  if (item.slot === "1:30–5:00") {
+    const meeting = picks.meeting;
+    const binLine = meeting?.bin
+      ? `<p class="bin-inline">${escapeHtml(meeting.bin.name)}</p>`
+      : "";
+    return `
+      <article class="plan-card is-picked ${doneClass}">
+        ${blockMeta(item)}
+        <p class="muted block-detail">${escapeHtml(item.detail)}</p>
+        ${pickCard(meeting, `${binLine}<p class="only-if">Only if calls overlap</p>`)}
+      </article>
+    `;
+  }
+
+  if (item.slot === "5:00–6:30") {
+    return `
+      <article class="plan-card is-picked ${doneClass}">
+        ${blockMeta(item)}
+        ${pickCard(picks.wrestling)}
+      </article>
+    `;
+  }
+
+  return `
+    <article class="plan-card is-routine ${doneClass}">
+      ${blockMeta(item)}
+      <p class="block-detail">${escapeHtml(item.detail || item.title)}</p>
+    </article>
+  `;
+}
+
+function renderWrapUp() {
+  const daily = currentDaily();
+  const saved = wrapSaved();
+  const badge = saved
+    ? `<span class="save-badge">${escapeHtml(statusLabel(HELD_TO_STATUS[state.data.day.dailyLog.screenHeld] || state.data.day.screenStatus))}</span>`
+    : "";
+
+  return `
+    <section class="card wrap-card">
+      <button class="wrap-toggle" id="wrap-toggle" type="button">
+        <span>Wrap Up Today</span>
+        ${badge}
+        <span class="wrap-chevron">${state.wrapOpen ? "▾" : "▸"}</span>
+      </button>
+      ${
+        state.wrapOpen
+          ? `<div id="wrap-up-form">
+              <p class="field-label">Screen-free today?</p>
+              <div class="chips">
+                ${[
+                  ["yes", "Held"],
+                  ["partial", "Partial"],
+                  ["screens", "Screens Used"],
+                ]
+                  .map(
+                    ([value, label]) =>
+                      `<button class="chip ${daily.screenHeld === value ? "is-on" : ""}" data-screen-held="${value}" type="button">${label}</button>`
+                  )
+                  .join("")}
+              </div>
+              <p class="field-label">Roman's 11:30 lesson?</p>
+              <div class="chips">
+                ${[
+                  ["nailed", "Nailed"],
+                  ["working", "Working"],
+                  ["struggled", "Struggled"],
+                ]
+                  .map(
+                    ([value, label]) =>
+                      `<button class="chip ${daily.romanLesson === value ? "is-on" : ""}" data-lesson="${value}" type="button">${label}</button>`
+                  )
+                  .join("")}
+              </div>
+              <label class="field-label" for="wrap-note">What worked or caused friction?</label>
+              <input class="note-input" id="wrap-note" maxlength="240" value="${escapeHtml(daily.worked)}" placeholder="Optional 1-line note" />
+              <button class="primary" id="save-day" type="button">Save Day</button>
+            </div>`
+          : ""
+      }
+    </section>
   `;
 }
 
 function renderToday() {
-  const { day, week } = state.data;
-  const daily = currentDaily();
-
+  const { day } = state.data;
   return `
     <div class="stack">
-      ${renderBanner()}
-      <section class="card">
-        <p class="muted">${escapeHtml(formatLongDate(day.date))}</p>
-        <h2>Weekday screen-free status</h2>
-        <p class="muted">Screen-free is the weekday default. Each day shows what actually held.</p>
-        <div class="dots" style="margin-top:12px">
-          ${week.days
-            .map((item) => {
-              const label = WEEKDAY_LABELS[item.weekday];
-              return `
-                <div class="dot ${statusClass(item.screenStatus)} ${item.date === day.date ? "is-today" : ""}">
-                  <span>${label}</span>
-                  <span class="mark"></span>
-                  <span>${escapeHtml(statusLabel(item.screenStatus))}</span>
-                </div>`;
-            })
-            .join("")}
-        </div>
-      </section>
-
-      <section class="card">
-        <div class="spread">
-          <h2>Daily rhythm</h2>
-          <span class="muted">${day.checklist.filter((item) => item.done).length}/${day.checklist.length}</span>
-        </div>
-        ${
-          day.checklist.length
-            ? day.checklist
-                .map((item) => {
-                  if (state.editingItem === item.id) {
-                    return `
-                      <div class="edit-box">
-                        <input data-edit-slot="${item.id}" value="${escapeHtml(item.slot || "")}" maxlength="24" placeholder="Time" />
-                        <input data-edit-title="${item.id}" value="${escapeHtml(item.title)}" maxlength="160" />
-                        <div class="bin-actions">
-                          <button class="primary" data-save-item="${item.id}" type="button">Save</button>
-                          <button data-cancel-item type="button">Cancel</button>
-                        </div>
-                      </div>`;
-                  }
-                  return `
-                    <div class="check-item ${item.done ? "is-done" : ""}">
-                      <button class="check-toggle" data-toggle="${item.id}" type="button" aria-label="Toggle ${escapeHtml(item.title)}">${item.done ? "✓" : ""}</button>
-                      <div>
-                        ${item.slot ? `<div class="slot">${escapeHtml(item.slot)}</div>` : ""}
-                        <div class="check-title">${escapeHtml(item.title)}</div>
-                      </div>
-                      <div class="item-tools">
-                        <button class="icon-btn" data-edit-item="${item.id}" type="button" aria-label="Edit item">✎</button>
-                        <button class="icon-btn" data-delete-item="${item.id}" type="button" aria-label="Delete item">×</button>
-                      </div>
-                    </div>`;
-                })
-                .join("")
-            : `<p class="empty">No items yet. Add one below.</p>`
-        }
-        <form class="composer stacked" id="add-item-form">
-          <input id="new-slot" name="slot" maxlength="24" placeholder="Time, optional" />
-          <input id="new-item" name="title" maxlength="160" placeholder="Add a rhythm item" />
-          <button class="primary" type="submit">Add</button>
-        </form>
-        <button class="ghost" id="reset-day" type="button" style="width:100%;margin-top:10px">Reset for a new day</button>
-      </section>
-
-      <section class="card" id="daily-log-form">
-        <h2>Daily Log</h2>
-        <p class="muted">What actually happened today. Both phones share this card.</p>
-        <div class="parents" style="margin:10px 0">
-          ${state.data.family.parents
-            .map(
-              (parent) =>
-                `<button class="parent-btn ${daily.parent === parent ? "is-on" : ""}" data-daily-parent="${parent}" type="button">${parent}</button>`
-            )
-            .join("")}
-        </div>
-        <p class="field-label">Screen-free held?</p>
-        <div class="chips">
-          ${[
-            ["yes", "Yes"],
-            ["partial", "Partial"],
-            ["screens", "Screens Used"],
-          ]
-            .map(
-              ([value, label]) =>
-                `<button class="chip ${daily.screenHeld === value ? "is-on" : ""}" data-screen-held="${value}" type="button">${label}</button>`
-            )
-            .join("")}
-        </div>
-        <p class="field-label">Roman's 11:30 lesson</p>
-        <div class="chips">
-          ${[
-            ["nailed", "Nailed"],
-            ["working", "Working"],
-            ["struggled", "Struggled"],
-          ]
-            .map(
-              ([value, label]) =>
-                `<button class="chip ${daily.romanLesson === value ? "is-on" : ""}" data-lesson="${value}" type="button">${label}</button>`
-            )
-            .join("")}
-        </div>
-        <label class="field-label" for="daily-worked">What worked</label>
-        <input class="note-input" id="daily-worked" maxlength="240" value="${escapeHtml(daily.worked)}" placeholder="Short win" />
-        <label class="field-label" for="daily-friction">Where friction hit</label>
-        <input class="note-input" id="daily-friction" maxlength="240" value="${escapeHtml(daily.friction)}" placeholder="Short friction note" />
-        <label class="field-label" for="daily-rhys">Rhys note</label>
-        <input class="note-input" id="daily-rhys" maxlength="240" value="${escapeHtml(daily.rhysNote)}" placeholder="How Rhys did" />
-        <button class="ghost swap-toggle ${daily.binSwapNeeded ? "is-on" : ""}" id="bin-swap-toggle" type="button">
-          Bin swap needed? ${daily.binSwapNeeded ? "Yes" : "No"}
-        </button>
-        ${
-          daily.binSwapNeeded
-            ? `<input class="note-input" id="daily-bin-note" maxlength="160" value="${escapeHtml(daily.binSwapNote)}" placeholder="Which bin / note" />`
-            : ""
-        }
-        <button class="primary" id="save-daily-log" type="button" style="width:100%;margin-top:12px">Save Daily Log</button>
-      </section>
-
-      <section class="card">
-        <h2>Quick activity log</h2>
-        <div class="chips" id="kind-chips">
-          ${state.data.catalogs.logKinds
-            .map(
-              (kind) =>
-                `<button class="chip ${state.selectedKind === kind ? "is-on" : ""}" data-kind="${escapeHtml(kind)}" type="button">${escapeHtml(kind)}</button>`
-            )
-            .join("")}
-        </div>
-        <div class="parents" style="margin-top:10px">
-          ${state.data.family.parents
-            .map(
-              (parent) =>
-                `<button class="parent-btn ${state.parent === parent ? "is-on" : ""}" data-parent="${parent}" type="button">${parent}</button>`
-            )
-            .join("")}
-        </div>
-        <input class="note-input" id="log-note" maxlength="160" placeholder="Optional short note" value="${escapeHtml(state.note)}" style="width:100%;margin-top:10px" />
-        <button class="primary" id="log-activity" type="button" style="width:100%;margin-top:10px">Log ${escapeHtml(state.selectedKind)}</button>
-        <div style="margin-top:8px">
-          ${
-            day.logs.length
-              ? day.logs
-                  .map(
-                    (entry) => `
-                      <div class="log-entry">
-                        <div class="spread">
-                          <strong>${escapeHtml(entry.kind)}</strong>
-                          <button class="icon-btn" data-delete-log="${entry.id}" type="button" aria-label="Delete log">×</button>
-                        </div>
-                        <div class="log-meta">${escapeHtml(entry.parent)} · ${escapeHtml(formatTime(entry.createdAt))}${entry.note ? ` · ${escapeHtml(entry.note)}` : ""}</div>
-                      </div>`
-                  )
-                  .join("")
-              : `<p class="empty">No activities logged yet today.</p>`
-          }
-        </div>
-      </section>
+      ${renderDateHeader()}
+      <div class="plan-stack">
+        ${day.checklist.map(renderPlanBlock).join("")}
+      </div>
+      ${renderWrapUp()}
     </div>
   `;
 }
 
 function renderBinCard(bin) {
-  const editing = state.editingBin === bin.id;
-  const rotateLabel = bin.section === "active" ? "Move to storage" : "Move to active";
   const canRotate = bin.kind === "enrichment";
+  const rotateLabel = bin.section === "active" ? "Store" : "Put Out";
   return `
     <article class="bin-card">
       <div class="spread">
@@ -375,41 +385,17 @@ function renderBinCard(bin) {
             : ""
         }
       </div>
-      ${
-        bin.kind === "high-shelf"
-          ? `<div class="safety-tag">Nap-time only while Rhys sleeps</div>`
-          : ""
-      }
+      ${bin.kind === "high-shelf" ? `<div class="safety-tag">High shelf — nap-time only</div>` : ""}
       <p class="muted" style="margin-top:6px">${escapeHtml(bin.contents || "No contents listed yet.")}</p>
-      <div class="bin-meta">${
-        bin.kind === "enrichment"
-          ? `Last rotated ${escapeHtml(formatShortDate(bin.lastRotated))}`
-          : bin.kind === "high-shelf"
-            ? "High-shelf safety split · never mixed with open bins"
-            : "Reserved for overlapping parent calls"
-      }</div>
-      ${
-        editing
-          ? `<div class="edit-box">
-              <input data-edit-name="${bin.id}" value="${escapeHtml(bin.name)}" maxlength="80" />
-              <textarea data-edit-contents="${bin.id}" rows="3" maxlength="280">${escapeHtml(bin.contents)}</textarea>
-              <div class="bin-actions">
-                <button class="primary" data-save-bin="${bin.id}" type="button">Save</button>
-                <button data-cancel-bin type="button">Cancel</button>
-              </div>
-            </div>`
-          : `<div class="bin-actions">
-              ${
-                bin.section === "meeting"
-                  ? `<button class="meeting-toggle is-${bin.meetingStatus}" data-meeting="${bin.id}" type="button">${bin.meetingStatus === "in_use" ? "Mark stashed" : "Mark in use"}</button>`
-                  : canRotate
-                    ? `<button data-rotate="${bin.id}" type="button">${rotateLabel}</button>`
-                    : ""
-              }
-              <button data-edit-bin="${bin.id}" type="button">Edit contents</button>
-              <button data-delete-bin="${bin.id}" type="button">Delete</button>
-            </div>`
-      }
+      <div class="bin-actions">
+        ${
+          bin.section === "meeting"
+            ? `<button class="meeting-toggle is-${bin.meetingStatus}" data-meeting="${bin.id}" type="button">${bin.meetingStatus === "in_use" ? "Stash" : "Put Out"}</button>`
+            : canRotate
+              ? `<button data-rotate="${bin.id}" type="button">${rotateLabel}</button>`
+              : ""
+        }
+      </div>
     </article>
   `;
 }
@@ -424,95 +410,24 @@ function renderBins() {
   return `
     <div class="stack">
       <section class="card">
-        <h2>Active Rotation</h2>
-        <p class="muted">Enrichment bins currently out. 4–5 items max each.</p>
+        <h2>Active Now</h2>
+        <p class="muted">The 2 enrichment bins currently out.</p>
         ${enrichmentActive.length ? enrichmentActive.map(renderBinCard).join("") : `<p class="empty">No enrichment bins out.</p>`}
       </section>
-      <section class="card">
-        <h2>In Storage</h2>
-        <p class="muted">Enrichment bins ready to rotate in.</p>
-        ${enrichmentStorage.length ? enrichmentStorage.map(renderBinCard).join("") : `<p class="empty">No enrichment bins in storage.</p>`}
-      </section>
       <section class="card safety-card">
-        <h2>High-Shelf · Roman 11:30 Box</h2>
-        <p class="muted">Small pieces and choking hazards. Nap-time only while Rhys sleeps. Never mixed with open bins.</p>
+        <h2>Roman 11:30 Box</h2>
+        <p class="muted">High shelf — nap-time only while Rhys sleeps.</p>
         ${highShelf.length ? highShelf.map(renderBinCard).join("") : `<p class="empty">No high-shelf box yet.</p>`}
       </section>
       <section class="card">
         <h2>Meeting-Only Bins</h2>
-        <p class="muted">Strictly for the 2–3 hours a week when both work calls overlap.</p>
+        <p class="muted">Overlapping calls only.</p>
         ${meeting.length ? meeting.map(renderBinCard).join("") : `<p class="empty">No meeting-only bins.</p>`}
       </section>
       <section class="card">
-        <h2>Add a bin</h2>
-        <form class="inline-form" id="add-bin-form">
-          <input name="name" maxlength="80" placeholder="Bin name" required />
-          <textarea name="contents" rows="3" maxlength="280" placeholder="What's inside"></textarea>
-          <select name="section">
-            <option value="active">Active enrichment</option>
-            <option value="storage">Storage enrichment</option>
-            <option value="high-shelf">High-shelf Roman 11:30</option>
-            <option value="meeting">Meeting-Only</option>
-          </select>
-          <button class="primary" type="submit">Add bin</button>
-        </form>
-      </section>
-    </div>
-  `;
-}
-
-function renderIdeas() {
-  const categories = ["All", ...state.data.catalogs.ideaCategories];
-  const ideas = state.data.ideas.filter(
-    (idea) => state.ideaFilter === "All" || idea.category === state.ideaFilter
-  );
-
-  return `
-    <div class="stack">
-      <section class="card">
-        <h2>Ideas & Curriculum</h2>
-        <p class="muted">Roman (3) Future-Man work and Rhys (1) parallel play. Practical capability, grit, real tools, and safe toddler jobs.</p>
-        <div class="pills" style="margin-top:12px">
-          ${categories
-            .map(
-              (category) =>
-                `<button class="pill ${state.ideaFilter === category ? "is-on" : ""}" data-filter="${escapeHtml(category)}" type="button">${escapeHtml(category)}</button>`
-            )
-            .join("")}
-        </div>
-      </section>
-      <section class="card">
-        ${
-          ideas.length
-            ? ideas
-                .map(
-                  (idea) => `
-                    <article class="idea-card">
-                      <strong>${escapeHtml(idea.title)}</strong>
-                      <div class="idea-meta">${escapeHtml(idea.category)}${idea.custom ? " · Custom" : ""}</div>
-                      <p class="muted" style="margin-top:6px">${escapeHtml(idea.detail)}</p>
-                      <div class="idea-actions">
-                        <button class="primary" data-add-idea="${idea.id}" type="button">+ Add to Today</button>
-                        ${idea.custom ? `<button data-delete-idea="${idea.id}" type="button">Delete</button>` : ""}
-                      </div>
-                    </article>`
-                )
-                .join("")
-            : `<p class="empty">No ideas in this filter.</p>`
-        }
-      </section>
-      <section class="card">
-        <h2>Add a custom idea</h2>
-        <form class="inline-form" id="add-idea-form">
-          <input name="title" maxlength="120" placeholder="Idea title" required />
-          <textarea name="detail" rows="3" maxlength="240" placeholder="Short how-to"></textarea>
-          <select name="category">
-            ${state.data.catalogs.ideaCategories
-              .map((category) => `<option value="${escapeHtml(category)}">${escapeHtml(category)}</option>`)
-              .join("")}
-          </select>
-          <button class="primary" type="submit">Save idea</button>
-        </form>
+        <h2>In Storage</h2>
+        <p class="muted">Ready to rotate in.</p>
+        ${enrichmentStorage.length ? enrichmentStorage.map(renderBinCard).join("") : `<p class="empty">No enrichment bins in storage.</p>`}
       </section>
     </div>
   `;
@@ -523,17 +438,16 @@ function renderWeek() {
 
   return `
     <div class="stack">
-      ${renderBanner()}
       <section class="card">
         <h2>This week</h2>
         <p class="muted">${escapeHtml(formatShortDate(week.start))} – ${escapeHtml(formatShortDate(week.end))}</p>
-        <p class="muted" style="margin-top:6px">Actual screen-free status for each weekday. No quota.</p>
+        <p class="muted" style="margin-top:6px">Screen-free status for each weekday.</p>
         <div class="dots" style="margin-top:12px">
           ${week.days
             .map((item) => {
               const label = WEEKDAY_LABELS[item.weekday];
               return `
-                <div class="dot ${statusClass(item.screenStatus)}">
+                <div class="dot ${statusClass(item.screenStatus)} ${item.date === viewingDate() ? "is-today" : ""}">
                   <span>${label}</span>
                   <span class="mark"></span>
                   <span>${escapeHtml(statusLabel(item.screenStatus))}</span>
@@ -544,45 +458,43 @@ function renderWeek() {
       </section>
 
       <section class="card">
-        <div class="spread">
-          <h2>Daily logs</h2>
-        </div>
+        <h2>Logged days</h2>
         ${week.days
           .map((item) => {
             const log = item.dailyLog || {};
+            const saved = Boolean(log.updatedAt);
             return `
               <article class="history-card">
                 <div class="spread">
                   <strong>${escapeHtml(formatLongDate(item.date))}</strong>
                   <span class="muted">${escapeHtml(statusLabel(item.screenStatus))}</span>
                 </div>
-                <p class="log-meta">Roman 11:30: ${escapeHtml(LESSON_LABELS[log.romanLesson] || "Unset")}</p>
-                <p class="muted" style="margin-top:6px"><strong>Worked:</strong> ${escapeHtml(log.worked || "—")}</p>
-                <p class="muted"><strong>Friction:</strong> ${escapeHtml(log.friction || "—")}</p>
-                <p class="muted"><strong>Rhys:</strong> ${escapeHtml(log.rhysNote || "—")}</p>
-                <p class="muted"><strong>Bin swap:</strong> ${log.binSwapNeeded ? escapeHtml(log.binSwapNote || "Yes") : "No"}</p>
-                ${log.parent ? `<p class="log-meta">Logged by ${escapeHtml(log.parent)}</p>` : `<p class="empty">No daily log yet.</p>`}
+                ${
+                  saved
+                    ? `<p class="log-meta">Roman 11:30: ${escapeHtml(LESSON_LABELS[log.romanLesson] || "Unset")}</p>
+                       <p class="muted" style="margin-top:6px">${escapeHtml(log.worked || "No note")}</p>
+                       ${log.parent ? `<p class="log-meta">Saved by ${escapeHtml(log.parent)}</p>` : ""}`
+                    : `<p class="empty">Not wrapped up yet.</p>`
+                }
               </article>`;
           })
           .join("")}
         <button class="primary" id="copy-weekly-report" type="button" style="width:100%;margin-top:12px">Copy Weekly Report for Boys' Day</button>
-        <pre class="report-preview" id="report-preview">${escapeHtml(state.reportText || "Save Friday's log, then copy the weekly report.")}</pre>
+        <pre class="report-preview" id="report-preview">${escapeHtml(state.reportText || "Wrap up the days, then copy the weekly report.")}</pre>
       </section>
     </div>
   `;
 }
 
 function captureDailyDraftFromDom() {
-  if (!document.getElementById("daily-log-form")) return;
+  if (!document.getElementById("wrap-up-form")) return;
   const draft = currentDaily();
-  draft.worked = document.getElementById("daily-worked")?.value ?? draft.worked;
-  draft.friction = document.getElementById("daily-friction")?.value ?? draft.friction;
-  draft.rhysNote = document.getElementById("daily-rhys")?.value ?? draft.rhysNote;
-  draft.binSwapNote = document.getElementById("daily-bin-note")?.value ?? draft.binSwapNote;
+  draft.worked = document.getElementById("wrap-note")?.value ?? draft.worked;
   state.dailyDraft = draft;
 }
 
 function render() {
+  syncParentToggle();
   if (!state.data) {
     view.innerHTML = `<section class="card"><p class="muted">Loading the shared day…</p></section>`;
     return;
@@ -593,7 +505,6 @@ function render() {
   const html = {
     today: renderToday,
     bins: renderBins,
-    ideas: renderIdeas,
     week: renderWeek,
   }[state.tab]();
 
@@ -610,6 +521,15 @@ function render() {
   }
 }
 
+async function changeDate(nextDate) {
+  captureDailyDraftFromDom();
+  state.selectedDate = nextDate;
+  state.dailyDraft = null;
+  state.wrapOpen = false;
+  state.reportText = "";
+  await loadState();
+}
+
 function onTabClick(event) {
   const button = event.target.closest("[data-tab]");
   if (!button) return;
@@ -619,6 +539,14 @@ function onTabClick(event) {
     tab.classList.toggle("is-active", tab.dataset.tab === state.tab);
   });
   render();
+}
+
+function onParentClick(event) {
+  const button = event.target.closest("[data-who]");
+  if (!button) return;
+  state.parent = button.dataset.who;
+  localStorage.setItem("boys-day-parent", state.parent);
+  syncParentToggle();
 }
 
 async function copyWeeklyReport() {
@@ -643,60 +571,41 @@ async function onViewClick(event) {
   const target = event.target.closest("button");
   if (!target || !state.data) return;
 
+  if (target.dataset.shiftDate) {
+    await changeDate(addDays(viewingDate(), Number(target.dataset.shiftDate)));
+    return;
+  }
+
+  if (target.hasAttribute("data-jump-today")) {
+    await changeDate(localDate());
+    return;
+  }
+
   if (target.dataset.toggle) {
     const item = state.data.day.checklist.find((entry) => entry.id === target.dataset.toggle);
     if (!item) return;
     await mutate(`/api/checklist/${item.id}`, {
       method: "PATCH",
-      body: JSON.stringify({ date: localDate(), done: !item.done }),
+      body: JSON.stringify({
+        date: viewingDate(),
+        done: !item.done,
+        parent: state.parent,
+      }),
     });
     return;
   }
 
-  if (target.dataset.deleteItem) {
-    await mutate(`/api/checklist/${target.dataset.deleteItem}?date=${localDate()}`, {
-      method: "DELETE",
-    });
-    return;
-  }
-
-  if (target.dataset.editItem) {
-    state.editingItem = target.dataset.editItem;
-    render();
-    return;
-  }
-
-  if (target.hasAttribute("data-cancel-item")) {
-    state.editingItem = null;
-    render();
-    return;
-  }
-
-  if (target.dataset.saveItem) {
-    const id = target.dataset.saveItem;
-    const title = document.querySelector(`[data-edit-title="${id}"]`)?.value || "";
-    const slot = document.querySelector(`[data-edit-slot="${id}"]`)?.value || "";
-    state.editingItem = null;
-    await mutate(`/api/checklist/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ date: localDate(), title, slot }),
-    });
-    return;
-  }
-
-  if (target.id === "reset-day") {
-    await mutate("/api/checklist/reset", {
+  if (target.dataset.swap) {
+    await mutate("/api/day-picks/swap", {
       method: "POST",
-      body: JSON.stringify({ date: localDate() }),
+      body: JSON.stringify({ date: viewingDate(), slot: target.dataset.swap }),
     });
-    toast("Rhythm reset for today");
     return;
   }
 
-  if (target.dataset.dailyParent) {
+  if (target.id === "wrap-toggle") {
     captureDailyDraftFromDom();
-    state.dailyDraft = { ...currentDaily(), parent: target.dataset.dailyParent };
-    state.parent = target.dataset.dailyParent;
+    state.wrapOpen = !state.wrapOpen;
     render();
     return;
   }
@@ -715,125 +624,38 @@ async function onViewClick(event) {
     return;
   }
 
-  if (target.id === "bin-swap-toggle") {
-    captureDailyDraftFromDom();
-    state.dailyDraft = { ...currentDaily(), binSwapNeeded: !currentDaily().binSwapNeeded };
-    render();
-    return;
-  }
-
-  if (target.id === "save-daily-log") {
+  if (target.id === "save-day") {
     captureDailyDraftFromDom();
     const daily = currentDaily();
     await mutate("/api/daily-log", {
       method: "POST",
-      body: JSON.stringify({ date: localDate(), ...daily }),
-    });
-    toast("Daily log saved");
-    return;
-  }
-
-  if (target.dataset.kind) {
-    state.selectedKind = target.dataset.kind;
-    render();
-    return;
-  }
-
-  if (target.dataset.parent) {
-    state.parent = target.dataset.parent;
-    render();
-    return;
-  }
-
-  if (target.id === "log-activity") {
-    const note = document.getElementById("log-note")?.value || "";
-    state.note = "";
-    await mutate("/api/logs", {
-      method: "POST",
       body: JSON.stringify({
-        date: localDate(),
-        kind: state.selectedKind,
+        date: viewingDate(),
         parent: state.parent,
-        note,
+        screenHeld: daily.screenHeld,
+        romanLesson: daily.romanLesson,
+        worked: daily.worked,
       }),
     });
-    toast("Activity logged");
-    return;
-  }
-
-  if (target.dataset.deleteLog) {
-    await mutate(`/api/logs/${target.dataset.deleteLog}?date=${localDate()}`, {
-      method: "DELETE",
-    });
+    state.wrapOpen = false;
+    render();
+    toast("Day saved");
     return;
   }
 
   if (target.dataset.rotate) {
     await mutate(`/api/bins/${target.dataset.rotate}/rotate`, {
       method: "POST",
-      body: JSON.stringify({ date: localDate() }),
+      body: JSON.stringify({ date: viewingDate() }),
     });
-    toast("Bin rotated");
+    toast("Bin updated");
     return;
   }
 
   if (target.dataset.meeting) {
     await mutate(`/api/bins/${target.dataset.meeting}/meeting`, {
       method: "POST",
-      body: JSON.stringify({ date: localDate() }),
-    });
-    return;
-  }
-
-  if (target.dataset.editBin) {
-    state.editingBin = target.dataset.editBin;
-    render();
-    return;
-  }
-
-  if (target.hasAttribute("data-cancel-bin")) {
-    state.editingBin = null;
-    render();
-    return;
-  }
-
-  if (target.dataset.saveBin) {
-    const id = target.dataset.saveBin;
-    const name = document.querySelector(`[data-edit-name="${id}"]`)?.value || "";
-    const contents = document.querySelector(`[data-edit-contents="${id}"]`)?.value || "";
-    state.editingBin = null;
-    await mutate(`/api/bins/${id}`, {
-      method: "PATCH",
-      body: JSON.stringify({ date: localDate(), name, contents }),
-    });
-    return;
-  }
-
-  if (target.dataset.deleteBin) {
-    await mutate(`/api/bins/${target.dataset.deleteBin}?date=${localDate()}`, {
-      method: "DELETE",
-    });
-    return;
-  }
-
-  if (target.dataset.filter) {
-    state.ideaFilter = target.dataset.filter;
-    render();
-    return;
-  }
-
-  if (target.dataset.addIdea) {
-    await mutate(`/api/ideas/${target.dataset.addIdea}/add-to-today`, {
-      method: "POST",
-      body: JSON.stringify({ date: localDate() }),
-    });
-    toast("Added to today's checklist");
-    return;
-  }
-
-  if (target.dataset.deleteIdea) {
-    await mutate(`/api/ideas/${target.dataset.deleteIdea}?date=${localDate()}`, {
-      method: "DELETE",
+      body: JSON.stringify({ date: viewingDate() }),
     });
     return;
   }
@@ -847,63 +669,15 @@ async function onViewClick(event) {
   }
 }
 
-async function onViewSubmit(event) {
-  const form = event.target;
-  if (!(form instanceof HTMLFormElement)) return;
-  event.preventDefault();
-
-  if (form.id === "add-item-form") {
-    const title = form.title.value.trim();
-    const slot = form.slot.value.trim();
-    if (!title) return;
-    form.reset();
-    await mutate("/api/checklist", {
-      method: "POST",
-      body: JSON.stringify({ date: localDate(), title, slot }),
-    });
-    return;
-  }
-
-  if (form.id === "add-bin-form") {
-    await mutate("/api/bins", {
-      method: "POST",
-      body: JSON.stringify({
-        date: localDate(),
-        name: form.name.value,
-        contents: form.contents.value,
-        section: form.section.value,
-      }),
-    });
-    form.reset();
-    return;
-  }
-
-  if (form.id === "add-idea-form") {
-    await mutate("/api/ideas", {
-      method: "POST",
-      body: JSON.stringify({
-        date: localDate(),
-        title: form.title.value,
-        detail: form.detail.value,
-        category: form.category.value,
-      }),
-    });
-    form.reset();
-  }
-}
-
 function onViewInput(event) {
-  if (event.target.id === "log-note") {
-    state.note = event.target.value;
-  }
-  if (event.target.closest("#daily-log-form")) {
+  if (event.target.closest("#wrap-up-form")) {
     captureDailyDraftFromDom();
   }
 }
 
 document.querySelector(".tabbar").addEventListener("click", onTabClick);
+document.querySelector(".topbar").addEventListener("click", onParentClick);
 view.addEventListener("click", onViewClick);
-view.addEventListener("submit", onViewSubmit);
 view.addEventListener("input", onViewInput);
 
 if ("serviceWorker" in navigator) {
@@ -912,6 +686,8 @@ if ("serviceWorker" in navigator) {
   });
 }
 
+state.selectedDate = localDate();
+syncParentToggle();
 await loadState();
 setInterval(async () => {
   try {

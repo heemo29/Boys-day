@@ -12,6 +12,7 @@ import {
   LESSON_RESULTS,
   LOG_KINDS,
   PARENTS,
+  PLAN_SLOTS,
   ROLLOUT,
   SCREEN_HELD_CHOICES,
   SCREEN_STATUSES,
@@ -21,7 +22,7 @@ const ROOT = fileURLToPath(new URL(".", import.meta.url));
 const PUBLIC = join(ROOT, "public");
 const DATA_DIR = join(ROOT, "data");
 const PORT = Number(process.env.PORT) || 3847;
-const SEED_VERSION = "2";
+const SEED_VERSION = "3";
 
 const store = await createStore(DATA_DIR);
 
@@ -72,12 +73,25 @@ async function bumpRev() {
   return next;
 }
 
-async function insertSeedBinsAndIdeas() {
-  const created = nowIso();
-  await store.run("DELETE FROM bins");
-  await store.run("DELETE FROM ideas WHERE custom = 0");
+function daysSinceEpoch(date) {
+  const [y, m, d] = date.split("-").map(Number);
+  return Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+}
 
+function sortIdeas(ideas) {
+  return [...ideas].sort((a, b) => a.title.localeCompare(b.title) || a.id.localeCompare(b.id));
+}
+
+function slotDef(slot) {
+  return PLAN_SLOTS.find((item) => item.slot === slot) || null;
+}
+
+async function insertMissingBins() {
+  const existing = await store.all("SELECT name FROM bins");
+  const names = new Set(existing.map((row) => row.name));
+  const created = nowIso();
   for (const bin of DEFAULT_BINS) {
+    if (names.has(bin.name)) continue;
     await store.run(
       `INSERT INTO bins (id, name, contents, section, kind, meeting_status, last_rotated, created_at)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -93,8 +107,14 @@ async function insertSeedBinsAndIdeas() {
       ]
     );
   }
+}
 
+async function insertMissingIdeas() {
+  const existing = await store.all("SELECT title FROM ideas");
+  const titles = new Set(existing.map((row) => row.title));
+  const created = nowIso();
   for (const idea of DEFAULT_IDEAS) {
+    if (titles.has(idea.title)) continue;
     await store.run(
       `INSERT INTO ideas (id, title, detail, category, custom, created_at)
        VALUES (?, ?, ?, ?, 0, ?)`,
@@ -103,32 +123,137 @@ async function insertSeedBinsAndIdeas() {
   }
 }
 
-async function insertChecklist(date, created = nowIso()) {
+async function insertChecklist(date, created = nowIso(), previousBySlot = new Map()) {
   for (const [index, item] of DEFAULT_CHECKLIST.entries()) {
+    const previous = previousBySlot.get(item.slot);
     await store.run(
-      `INSERT INTO checklist (id, date, slot, title, done, sort, created_at)
-       VALUES (?, ?, ?, ?, 0, ?, ?)`,
-      [randomUUID(), date, item.slot, item.title, index, created]
+      `INSERT INTO checklist (id, date, slot, title, done, sort, created_at, checked_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      [
+        previous?.id || randomUUID(),
+        date,
+        item.slot,
+        item.title,
+        previous ? Number(previous.done) : 0,
+        index,
+        previous?.created_at || created,
+        previous?.checked_by || null,
+      ]
     );
   }
 }
 
-async function seedIfNeeded() {
-  if ((await getMeta("seeded")) === "1" && (await getMeta("seed_version")) === SEED_VERSION) {
+async function ensurePlanChecklist(date) {
+  const rows = await store.all(
+    "SELECT * FROM checklist WHERE date = ? ORDER BY sort ASC, created_at ASC",
+    [date]
+  );
+  const expectedSlots = DEFAULT_CHECKLIST.map((item) => item.slot);
+  const matches =
+    rows.length === expectedSlots.length &&
+    expectedSlots.every((slot, index) => rows[index].slot === slot);
+
+  if (matches) {
+    for (const [index, item] of DEFAULT_CHECKLIST.entries()) {
+      if (rows[index].title !== item.title) {
+        await store.run("UPDATE checklist SET title = ? WHERE id = ?", [item.title, rows[index].id]);
+      }
+    }
     return;
   }
 
-  if ((await getMeta("seeded")) !== "1") {
-    await insertSeedBinsAndIdeas();
+  const previousBySlot = new Map(rows.filter((row) => row.slot).map((row) => [row.slot, row]));
+  await store.run("DELETE FROM checklist WHERE date = ?", [date]);
+  await insertChecklist(date, nowIso(), previousBySlot);
+}
+
+async function ideasForCategory(category) {
+  return sortIdeas(
+    (await store.all("SELECT * FROM ideas WHERE category = ?", [category])).map(mapIdea)
+  );
+}
+
+async function meetingBins() {
+  return (
+    await store.all(
+      "SELECT * FROM bins WHERE kind = 'meeting' OR section = 'meeting' ORDER BY name ASC"
+    )
+  ).map(mapBin);
+}
+
+function autoIdea(date, pool, avoidId = null) {
+  if (!pool.length) return null;
+  let index = daysSinceEpoch(date) % pool.length;
+  if (avoidId && pool.length > 1 && pool[index].id === avoidId) {
+    index = (index + 1) % pool.length;
+  }
+  return pool[index];
+}
+
+function autoMeetingBin(date, bins) {
+  if (!bins.length) return null;
+  return bins[daysSinceEpoch(date) % bins.length];
+}
+
+async function upsertDayPick(date, slot, ideaId, binId) {
+  await store.run(
+    `INSERT INTO day_picks (date, slot, idea_id, bin_id, updated_at)
+     VALUES (?, ?, ?, ?, ?)
+     ON CONFLICT(date, slot) DO UPDATE SET
+       idea_id = excluded.idea_id,
+       bin_id = excluded.bin_id,
+       updated_at = excluded.updated_at`,
+    [date, slot, ideaId, binId, nowIso()]
+  );
+}
+
+async function ensureDayPicks(date) {
+  const bins = await meetingBins();
+  for (const def of PLAN_SLOTS) {
+    const existing = await store.get("SELECT * FROM day_picks WHERE date = ? AND slot = ?", [
+      date,
+      def.slot,
+    ]);
+    const pool = await ideasForCategory(def.category);
+    const currentIdea = existing ? pool.find((idea) => idea.id === existing.idea_id) : null;
+    if (currentIdea) {
+      if (def.slot === "meeting" && existing.bin_id) {
+        const binStillThere = bins.find((bin) => bin.id === existing.bin_id);
+        if (binStillThere) continue;
+      } else if (def.slot !== "meeting") {
+        continue;
+      }
+    }
+
+    const yesterday = await store.get("SELECT idea_id FROM day_picks WHERE date = ? AND slot = ?", [
+      previousDate(date),
+      def.slot,
+    ]);
+    const avoidId = yesterday?.idea_id || autoIdea(previousDate(date), pool)?.id || null;
+    const idea = currentIdea || autoIdea(date, pool, avoidId);
+    if (!idea) continue;
+    const bin =
+      def.slot === "meeting"
+        ? bins.find((item) => item.id === existing?.bin_id) || autoMeetingBin(date, bins)
+        : null;
+    await upsertDayPick(date, def.slot, idea.id, bin?.id || null);
+  }
+}
+
+async function seedIfNeeded() {
+  const firstRun = (await getMeta("seeded")) !== "1";
+  await insertMissingBins();
+  await insertMissingIdeas();
+
+  if (firstRun) {
     await setMeta("seeded", "1");
     await setMeta("rev", "1");
-  } else {
-    await insertSeedBinsAndIdeas();
+  } else if ((await getMeta("seed_version")) !== SEED_VERSION) {
     await store.run("UPDATE days SET screen_status = 'held' WHERE screen_status = 'screen-free'");
     const dates = await store.all("SELECT date FROM days");
     for (const row of dates) {
-      await store.run("DELETE FROM checklist WHERE date = ?", [row.date]);
-      await insertChecklist(row.date);
+      await ensurePlanChecklist(row.date);
+      await ensureDayPicks(row.date);
     }
     await bumpRev();
   }
@@ -138,22 +263,29 @@ async function seedIfNeeded() {
 
 async function ensureDay(date) {
   const existing = await store.get("SELECT date FROM days WHERE date = ?", [date]);
-  if (existing) return;
-  const created = nowIso();
-  await store.run("INSERT INTO days (date, screen_status, updated_at) VALUES (?, NULL, ?)", [
-    date,
-    created,
-  ]);
-  await insertChecklist(date, created);
+  if (!existing) {
+    const created = nowIso();
+    await store.run("INSERT INTO days (date, screen_status, updated_at) VALUES (?, NULL, ?)", [
+      date,
+      created,
+    ]);
+    await insertChecklist(date, created);
+  } else {
+    await ensurePlanChecklist(date);
+  }
+  await ensureDayPicks(date);
 }
 
 function mapChecklist(row) {
+  const block = DEFAULT_CHECKLIST.find((item) => item.slot === row.slot);
   return {
     id: row.id,
     date: row.date,
     slot: row.slot || "",
     title: row.title,
+    detail: block?.detail || "",
     done: Boolean(Number(row.done)),
+    checkedBy: row.checked_by || null,
     sort: Number(row.sort),
     createdAt: row.created_at,
   };
@@ -243,10 +375,15 @@ function addDays(date, amount) {
   return next.toISOString().slice(0, 10);
 }
 
+function previousDate(date) {
+  return addDays(date, -1);
+}
+
 function mondayOf(date) {
   const day = weekdayIndex(date);
-  const offset = day === 0 ? -6 : 1 - day;
-  return addDays(date, offset);
+  if (day === 6) return addDays(date, 2);
+  if (day === 0) return addDays(date, 1);
+  return addDays(date, 1 - day);
 }
 
 function weekdaysOf(date) {
@@ -283,7 +420,29 @@ function phaseFor(date) {
   };
 }
 
+async function resolveDayPicks(date) {
+  const ideas = (await store.all("SELECT * FROM ideas")).map(mapIdea);
+  const bins = (await store.all("SELECT * FROM bins")).map(mapBin);
+  const rows = await store.all("SELECT * FROM day_picks WHERE date = ?", [date]);
+  const bySlot = new Map(rows.map((row) => [row.slot, row]));
+  const picks = {};
+  for (const def of PLAN_SLOTS) {
+    const row = bySlot.get(def.slot);
+    const idea = ideas.find((item) => item.id === row?.idea_id) || null;
+    const bin = bins.find((item) => item.id === row?.bin_id) || null;
+    picks[def.slot] = {
+      slot: def.slot,
+      label: def.label,
+      category: def.category,
+      idea,
+      bin,
+    };
+  }
+  return picks;
+}
+
 async function daySummary(date) {
+  await ensureDay(date);
   const day = await store.get("SELECT * FROM days WHERE date = ?", [date]);
   const daily = mapDailyLog(
     await store.get("SELECT * FROM daily_logs WHERE date = ?", [date]),
@@ -357,6 +516,9 @@ async function buildWeeklyReport(date) {
     lines.push(`Friction: ${log.friction || "—"}`);
     lines.push(`Rhys: ${log.rhysNote || "—"}`);
     lines.push(`Bin swap: ${log.binSwapNeeded ? log.binSwapNote || "Yes" : "No"}`);
+    if (log.worked || log.friction) {
+      lines.push(`Note: ${[log.worked, log.friction].filter(Boolean).join(" · ")}`);
+    }
     if (log.parent) lines.push(`Logged by: ${log.parent}`);
     lines.push("");
   }
@@ -392,6 +554,8 @@ async function buildState(date) {
   for (const weekDate of weekDates) {
     weekDays.push(await daySummary(weekDate));
   }
+  const bins = (await store.all("SELECT * FROM bins ORDER BY created_at ASC")).map(mapBin);
+  const picks = await resolveDayPicks(date);
   const historyRows = await store.all(
     `SELECT date FROM days
      WHERE date <= ?
@@ -434,13 +598,17 @@ async function buildState(date) {
       checklist,
       logs,
       dailyLog,
+      picks,
+      activeBins: bins.filter((bin) => bin.kind === "enrichment" && bin.section === "active"),
+      highShelfBin:
+        bins.find((bin) => bin.kind === "high-shelf" || bin.section === "high-shelf") || null,
     },
     week: {
       start: weekDates[0],
       end: weekDates[4],
       days: weekDays,
     },
-    bins: (await store.all("SELECT * FROM bins ORDER BY created_at ASC")).map(mapBin),
+    bins,
     ideas: (await store.all("SELECT * FROM ideas ORDER BY custom ASC, created_at ASC")).map(mapIdea),
     history,
     catalogs: {
@@ -684,16 +852,27 @@ async function handleApi(req, res, url) {
       const title = body.title !== undefined ? cleanText(body.title, 160) : item.title;
       const slot = body.slot !== undefined ? cleanText(body.slot, 24) : item.slot;
       const done = body.done !== undefined ? (body.done ? 1 : 0) : item.done;
+      let checkedBy = item.checked_by || null;
+      if (body.done !== undefined) {
+        if (done) {
+          const parent = body.parent;
+          if (!PARENTS.includes(parent)) {
+            json(res, 400, { error: "Parent must be Hayden or Taylor" });
+            return;
+          }
+          checkedBy = parent;
+        } else {
+          checkedBy = null;
+        }
+      }
       if (!title) {
         json(res, 400, { error: "Title required" });
         return;
       }
-      await store.run("UPDATE checklist SET title = ?, slot = ?, done = ? WHERE id = ?", [
-        title,
-        slot,
-        done,
-        item.id,
-      ]);
+      await store.run(
+        "UPDATE checklist SET title = ?, slot = ?, done = ?, checked_by = ? WHERE id = ?",
+        [title, slot, done, checkedBy, item.id]
+      );
       await store.run("UPDATE days SET updated_at = ? WHERE date = ?", [nowIso(), item.date]);
       await bumpRev();
       json(res, 200, await buildState(date || item.date));
@@ -716,6 +895,46 @@ async function handleApi(req, res, url) {
       await ensureDay(date);
       await store.run("DELETE FROM checklist WHERE date = ?", [date]);
       await insertChecklist(date);
+      await store.run("UPDATE days SET updated_at = ? WHERE date = ?", [nowIso(), date]);
+      await bumpRev();
+      json(res, 200, await buildState(date));
+      return;
+    }
+
+    if (method === "POST" && path === "/api/day-picks/swap") {
+      const slot = body.slot;
+      const def = slotDef(slot);
+      if (!def) {
+        json(res, 400, { error: "Invalid plan slot" });
+        return;
+      }
+      await ensureDay(date);
+      const pool = await ideasForCategory(def.category);
+      if (!pool.length) {
+        json(res, 400, { error: "No ideas in this category" });
+        return;
+      }
+      const current = await store.get("SELECT * FROM day_picks WHERE date = ? AND slot = ?", [
+        date,
+        slot,
+      ]);
+      const currentIndex = Math.max(
+        0,
+        pool.findIndex((idea) => idea.id === current?.idea_id)
+      );
+      const nextIdea = pool[(currentIndex + 1) % pool.length];
+      let binId = current?.bin_id || null;
+      if (slot === "meeting") {
+        const bins = await meetingBins();
+        if (bins.length) {
+          const binIndex = Math.max(
+            0,
+            bins.findIndex((bin) => bin.id === current?.bin_id)
+          );
+          binId = bins[(binIndex + 1) % bins.length].id;
+        }
+      }
+      await upsertDayPick(date, slot, nextIdea.id, binId);
       await store.run("UPDATE days SET updated_at = ? WHERE date = ?", [nowIso(), date]);
       await bumpRev();
       json(res, 200, await buildState(date));

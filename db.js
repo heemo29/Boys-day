@@ -61,6 +61,14 @@ const SCHEMA_STATEMENTS = [
     bin_swap_note TEXT,
     updated_at TEXT NOT NULL
   )`,
+  `CREATE TABLE IF NOT EXISTS day_picks (
+    date TEXT NOT NULL,
+    slot TEXT NOT NULL,
+    idea_id TEXT,
+    bin_id TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (date, slot)
+  )`,
 ];
 
 export function storageBackend() {
@@ -176,6 +184,9 @@ export async function createStore(dataDir) {
   const checklistColumns = await store.columnNames("checklist");
   if (!checklistColumns.includes("slot")) {
     await store.exec("ALTER TABLE checklist ADD COLUMN slot TEXT");
+  }
+  if (!checklistColumns.includes("checked_by")) {
+    await store.exec("ALTER TABLE checklist ADD COLUMN checked_by TEXT");
   }
 
   const binColumns = await store.columnNames("bins");
