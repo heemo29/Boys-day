@@ -21,11 +21,14 @@
   <body>
     <div id="app">
       <header class="topbar">
-        <div>
-          <p class="eyebrow">Hayden · Taylor · Roman (3) · Rhys (1)</p>
-          <h1>Boys' Day</h1>
+        <h1>Boys' Day</h1>
+        <div class="topbar-tools">
+          <div class="parent-toggle" role="group" aria-label="Who is using this phone">
+            <button class="parent-pill is-on" data-who="Hayden" type="button">Hayden</button>
+            <button class="parent-pill" data-who="Taylor" type="button">Taylor</button>
+          </div>
+          <span class="sync-dot" id="sync-pill" aria-live="polite" title="Connecting"></span>
         </div>
-        <div class="sync-pill" id="sync-pill" aria-live="polite">Connecting</div>
       </header>
 
       <main id="view" class="view"></main>
@@ -37,11 +40,7 @@
         </button>
         <button class="tab" data-tab="bins" type="button">
           <span class="tab-icon" aria-hidden="true">▣</span>
-          Toy Bins
-        </button>
-        <button class="tab" data-tab="ideas" type="button">
-          <span class="tab-icon" aria-hidden="true">✦</span>
-          Ideas
+          Bins
         </button>
         <button class="tab" data-tab="week" type="button">
           <span class="tab-icon" aria-hidden="true">▦</span>

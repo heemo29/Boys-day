@@ -1,4 +1,4 @@
-const CACHE = "boys-day-shell-v3";
+const CACHE = "boys-day-shell-v5";
 const SHELL = [
   "/",
   "/index.html",

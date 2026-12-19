@@ -2,6 +2,8 @@
 
 Shared mobile web app for Hayden and Taylor to run the weekday rhythm for Roman (3) and Rhys (1).
 
+Each calendar date already has a concrete plan. Open Today, follow the time blocks, and tap Swap only if you need a different idea.
+
 Locally, state lives in SQLite. On Render, set `DATABASE_URL` and the same app state is stored in PostgreSQL so it survives web-service restarts.
 
 ## Run
@@ -23,10 +25,11 @@ Then open `http://localhost:3847`. On a phone, use **Add to Home Screen**.
 
 ## Tabs
 
-- **Today** — weekday rhythm, daily log, activity log
-- **Toy Bins** — 5 enrichment bins, high-shelf Roman 11:30 box, 3 meeting-only bins
-- **Ideas** — Future-Man curriculum and Rhys parallel play
-- **Week** — Mon–Fri daily-log summary and **Copy Weekly Report for Boys' Day**
+- **Today** — automatic daily plan, Swap on the five picked slots, checkboxes, and Wrap Up Today
+- **Bins** — Active Now, Roman 11:30 Box, Meeting-Only, and In Storage
+- **Week** — Mon–Fri screen-free dots and **Copy Weekly Report for Boys' Day**
+
+Use the `‹` `›` controls on Today to peek at another date, including Monday Dec 21 during the weekend.
 
 ## Weekly report
 
